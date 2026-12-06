@@ -483,3 +483,38 @@ def test_gray_tone_uses_black_and_drops_a_steep_white():
     assert out[23] == pytest.approx(y[23], rel=0.05)
     # neutral 8 より明るい所は、neutral 8 の倍率のまま（白を基準まで持ち上げない）
     assert out[18] / out[19] == pytest.approx(1.05, rel=0.03)
+
+
+def test_stray_light_at_the_edge_is_dropped_but_not_what_hangs_under_the_hook():
+    h, w = 1200, 900
+    valid = np.ones((h, w), bool)
+    zone = framing.hang_zone((h, w), (450, 200), 1.0)
+    bright = np.zeros((h, w), bool)
+    bright[250:500, 0:350] = True  # 日差し（左の端に届く）
+    bright[:, 840:] = True  # 隣の白い壁（右の端。上から下まで）
+    bright[600:650, 700:750] = True  # 端に届かない明るい所（金具の光など）は残す
+    kept = framing.drop_stray_light(bright, valid, zone)
+    assert not kept[300, 100] and not kept[600, 870] and kept[620, 720]
+    # 白い服（フックの下に掛かっている）は、裾が写真の端で切れていても残す
+    bright[300:1200, 350:600] = True
+    kept = framing.drop_stray_light(bright, valid, zone)
+    assert kept[600, 450] and kept[1190, 450] and not kept[600, 870]
+
+
+def test_garment_is_the_blob_under_the_hook_not_the_largest_one():
+    foreground = np.zeros((1200, 900), bool)
+    foreground[300:500, 400:500] = True  # フックの下の小さい服
+    foreground[100:1100, 650:850] = True  # 離れた所の大きい塊
+    zone = framing.hang_zone(foreground.shape, (450, 200), 1.0)
+    assert framing.garment_component(foreground)[600, 700]
+    garment = framing.garment_component(foreground, zone)
+    assert garment[400, 450] and not garment[600, 700]
+    # フックの下に何も無ければ、今までどおり一番大きい塊
+    away = framing.hang_zone(foreground.shape, (100, 900), 1.0)
+    assert framing.garment_component(foreground, away)[600, 700]
+
+
+def test_find_hook_does_not_fail_when_the_garment_reaches_the_top():
+    garment = np.zeros((600, 400), bool)
+    garment[0:300, 150:250] = True
+    assert framing.find_hook(garment, garment, 1.0, np.zeros_like(garment)) == (199.5, 0.0)

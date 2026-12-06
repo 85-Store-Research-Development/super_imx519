@@ -288,8 +288,13 @@ def analyze(
             hidden.append((i, region & valid))
     empty = np.zeros(image.shape[:2], bool)
     objects = np.logical_or.reduce([empty, *erase, *(r for _, r in hidden)])
-    foreground = framing.foreground_mask(image, valid, exclude=objects)
-    garment = framing.garment_component(foreground)
+    # 較正のフックの位置が分かっていれば、その下に掛かっている物を服とみなす（日差し・端の写り込みを
+    # 服と取り違えない。framing.py の先頭）
+    zone = None
+    if layout and layout.hook_mm:
+        zone = framing.hang_zone(image.shape, tuple(view.to_view([layout.hook_mm])[0]), mm)
+    foreground = framing.foreground_mask(image, valid, exclude=objects, zone=zone)
+    garment = framing.garment_component(foreground, zone)
     # 板のうち服に隠れている所は消さない。見つからなかった板（hidden）だけでなく、見つかった板でも、
     # 服の裾や脇が板に掛かることがある（2026-11-21、River のパンツの裾が下の板に掛かり、板ごと
     # 壁で埋めたので、脚の縁が四角く欠けた）
@@ -310,7 +315,7 @@ def analyze(
         erase[k] = (region & ~covered) | spur
         changed = True
     if changed:
-        garment = framing.garment_component(foreground)
+        garment = framing.garment_component(foreground, zone)
     edges = framing.sharp_edges(image, mm) & valid & ~objects
     hook = framing.find_hook(foreground, garment, mm, edges)
     gy, gx = np.nonzero(garment)
