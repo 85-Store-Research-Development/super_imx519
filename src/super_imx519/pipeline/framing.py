@@ -10,6 +10,13 @@
 - 色が違う（Δa*b* が大きい）: 色のある服
 - 壁より明るい: 白い服、金属のフックの光ったところ
 - 壁よりはっきり暗い（影より暗い）: 黒・紺の服
+
+「壁より明るいだけ」の所は、服とは限らない: 壁に当たった日差しや、写真の端に写り込んだ隣の白い壁も
+そうなる（2026-12-06、端の白い帯を服と取り違えてフック探しが落ち、日差しとつながったベストは
+枠からはみ出すとみなして引きすぎた）。フックの位置（anchor。較正値）が分かっていれば、服は
+その下に掛かっているので、次の 2 つで見分ける。
+- 明るいだけの塊で、写っている範囲の端に届き、フックの下（hang_zone）に掛かっていないものは捨てる
+- 服は「一番大きい塊」ではなく、フックの下に掛かっている塊のうち一番大きいもの
 """
 
 from dataclasses import dataclass
@@ -21,6 +28,9 @@ CHROMA_DE = 10.0  # 色の差（Δa*b*）がこれより大きければ前景
 BRIGHTER_L = 8.0  # 壁よりこれだけ明るければ前景（ΔL*）
 DARKER_L = 25.0  # 壁よりこれだけ暗ければ前景（影はこれより明るい）
 FIT_STEP = 8  # 壁の面を当てはめるときの間引き
+# フックの下で、服が必ず通る範囲（フックの上端から下へ・左右へ）。ハンガーの首と服の襟が入る
+HANG_DOWN_MM = 600.0
+HANG_HALF_MM = 100.0
 
 
 @dataclass
@@ -39,10 +49,42 @@ def _design(x: np.ndarray, y: np.ndarray, w: int, h: int) -> np.ndarray:
     return np.stack([np.ones_like(u), u, v, u * u, u * v, v * v], axis=-1)
 
 
+def hang_zone(shape: tuple, anchor: tuple[float, float], mm_per_px: float) -> np.ndarray:
+    """フック（anchor = x, y。画素）の下で、服が必ず通る範囲。"""
+    h, w = shape[:2]
+    px = 1 / mm_per_px
+    x0, x1 = int(max(anchor[0] - HANG_HALF_MM * px, 0)), int(min(anchor[0] + HANG_HALF_MM * px, w))
+    y0, y1 = int(max(anchor[1], 0)), int(min(anchor[1] + HANG_DOWN_MM * px, h))
+    zone = np.zeros((h, w), bool)
+    zone[y0:y1, x0:x1] = True
+    return zone
+
+
+def drop_stray_light(bright: np.ndarray, valid: np.ndarray, zone: np.ndarray) -> np.ndarray:
+    """明るいだけの塊のうち、写っている範囲の端に届き、フックの下に掛かっていないものを除く。"""
+    # 写っている範囲の縁。画像の端も縁にする（OpenCV の既定では、端の外を「写っている」とみなす）
+    inner = cv2.erode(
+        valid.astype(np.uint8),
+        np.ones((5, 5), np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    border = valid & (inner == 0)
+    n, labels = cv2.connectedComponents(bright.astype(np.uint8))
+    stray = np.setdiff1d(np.unique(labels[border]), np.unique(labels[zone]))
+    return bright & ~np.isin(labels, stray[stray > 0])
+
+
 def foreground_mask(
-    bgr: np.ndarray, valid: np.ndarray, exclude: np.ndarray | None = None
+    bgr: np.ndarray,
+    valid: np.ndarray,
+    exclude: np.ndarray | None = None,
+    zone: np.ndarray | None = None,
 ) -> np.ndarray:
-    """壁ではない画素（服・ハンガー・フック・影）。exclude（マーカーやカード）は前景にしない。"""
+    """壁ではない画素（服・ハンガー・フック・影）。exclude（マーカーやカード）は前景にしない。
+
+    zone（hang_zone）を渡すと、日差しや端の写り込み（明るいだけで、端に届く塊）を前景にしない。
+    """
     h, w = bgr.shape[:2]
     lab = cv2.cvtColor(np.clip(bgr / 255, 0, 1).astype(np.float32), cv2.COLOR_BGR2Lab)
     usable = valid if exclude is None else valid & ~exclude
@@ -68,21 +110,33 @@ def foreground_mask(
     background = cv2.resize(grid.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
     diff = cv2.GaussianBlur(lab, (0, 0), 2) - background
     chroma = np.hypot(diff[..., 1], diff[..., 2])
-    mask = (chroma > CHROMA_DE) | (diff[..., 0] > BRIGHTER_L) | (diff[..., 0] < -DARKER_L)
-    mask &= valid
-    if exclude is not None:
-        mask &= ~exclude
+    usable_px = valid if exclude is None else valid & ~exclude
+    strong = ((chroma > CHROMA_DE) | (diff[..., 0] < -DARKER_L)) & usable_px
+    bright = (diff[..., 0] > BRIGHTER_L) & usable_px & ~strong
+    if zone is not None:
+        bright = drop_stray_light(bright, valid, zone)
+    mask = strong | bright
     mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
     return mask > 0
 
 
-def garment_component(foreground: np.ndarray) -> np.ndarray:
-    """前景のうち一番大きいもの（服）。中の穴（明るいところで拾えなかった部分）は埋める。"""
+def garment_component(foreground: np.ndarray, zone: np.ndarray | None = None) -> np.ndarray:
+    """前景のうち一番大きいもの（服）。中の穴（明るいところで拾えなかった部分）は埋める。
+
+    zone（hang_zone）を渡すと、フックの下に掛かっている塊の中から選ぶ（掛かっている塊が無ければ、
+    今までどおり全体で一番大きいもの）。
+    """
     n, labels, stats, _ = cv2.connectedComponentsWithStats(foreground.astype(np.uint8))
     if n < 2:
         raise ValueError("服が見つかりません（壁との差が小さすぎます）")
-    largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    area = stats[:, cv2.CC_STAT_AREA].astype(np.int64)
+    area[0] = 0
+    if zone is not None:
+        hanging = np.unique(labels[zone])
+        if (hanging > 0).any():
+            area[np.setdiff1d(np.arange(n), hanging)] = 0
+    largest = int(np.argmax(area))
     garment = (labels == largest).astype(np.uint8)
     contours, _ = cv2.findContours(garment, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(garment, contours, -1, 1, thickness=cv2.FILLED)
@@ -104,6 +158,8 @@ def find_hook(
     cx = float(np.median(xs[ys < top + 30 * px]))
     x0, x1 = int(max(cx - 60 * px, 0)), int(min(cx + 60 * px, foreground.shape[1]))
     y0 = int(max(top - 250 * px, 0))
+    if top <= y0 or x1 <= x0:  # 服が上の端まで届いていて、上を探す範囲が無い
+        return cx, float(top)
     window = (foreground[y0:top, x0:x1] & ~garment[y0:top, x0:x1]).astype(np.uint8)
     if edges is not None:  # 金具の灰色の部分は壁と色が近いので、輪郭でも拾う
         window |= cv2.dilate(edges[y0:top, x0:x1].astype(np.uint8), np.ones((5, 5), np.uint8))
