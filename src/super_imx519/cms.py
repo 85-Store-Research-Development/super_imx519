@@ -10,6 +10,7 @@ CMS の「写真から下書きを作る」で「下書きを作る」を押す�
   整えて仕上げる（pipeline/phone.py）。着丈・身幅（おおよそ）も測って report に入れる
 - アップ（develop）は、同じ商品の正面（無ければ背面）のカードの補正を、露出をそろえてから当てる
   （pipeline/closeup.py）。正面がまだ処理されていなければ、その回は待つ（ほかが処理中のとき）
+- 着用の写真（区分 worn）は、カードの補正を当てない（壁の前で撮らないので、光が違う）
 - 仕上がりは POST /api/photoSources/:id/result（multipart の file と _payload { report }）。
   CMS が商品写真にして、商品の「写真」に区分の順に並べる。失敗は /:id/error
 - CMS の API は 85store-cms の src/photo-intake/endpoints.ts。PC は tailnet の whois で通る
@@ -158,6 +159,11 @@ def process_source(cms: Cms, doc: dict, reference: dict | None, work: Path) -> d
             )
         if src.suffix.lower() == ".dng":
             report["exposure_scale"] = exposure.exposure_scale(src)
+    elif doc.get("role") == "worn":
+        # 着用の写真は壁の前で撮らない（光が違う）ので、正面のカードの補正は当てない
+        # （当てると、窓ぎわで撮った写真が真っ暗になる）。明るさだけ、その写真で合わせる
+        report = closeup.process_closeup(src, out, None, doc.get("label"))
+        report["warnings"] = ["着用の写真なので、色は補正していません"]
     else:
         report = closeup.process_closeup(src, out, reference, doc.get("label"))
     cms.result(doc["id"], out / "final.jpg", report)

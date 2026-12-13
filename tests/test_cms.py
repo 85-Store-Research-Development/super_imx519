@@ -192,6 +192,18 @@ def test_front_is_processed_before_closeups_and_gives_them_the_reference(monkeyp
     assert calls[0][2] is None and calls[1][2] == [[0.1, 0.1], [0.5, 0.6]]
 
 
+def test_worn_photos_do_not_get_the_reference(monkeypatch):
+    calls = []
+    _fake_processing(monkeypatch, calls)
+    fake = FakeCms(
+        [_doc(3, "develop", "worn"), _doc(2, "develop", "detail"), _doc(1, "wall", "front")]
+    )
+    assert cms.run_once(fake, log=lambda s: None) == 3
+    used = {c[1]: c[2] for c in calls if c[0] == "closeup"}
+    assert used == {"IMG_2.DNG": True, "IMG_3.DNG": False}  # 着用には正面の補正を当てない
+    assert fake.results[3]["warnings"] == ["着用の写真なので、色は補正していません"]
+
+
 def test_closeups_wait_while_another_worker_processes_the_front(monkeypatch):
     calls = []
     _fake_processing(monkeypatch, calls)
